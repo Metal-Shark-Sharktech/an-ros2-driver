@@ -42,7 +42,7 @@ aux_source_directory(src src_MAIN)
 list(REMOVE_ITEM src_MAIN src/main.cpp)
 aux_source_directory(../an-ros-common/src src_COMMON)
 
-add_library(${PROJECT_NAME}_lib
+add_library(${PROJECT_NAME}_lib STATIC
   ${src_MAIN}
   ${src_COMMON}
 )
