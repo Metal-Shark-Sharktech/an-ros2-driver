@@ -35,6 +35,8 @@
 #include <fstream>
 
 // C++ System Headers
+#include <algorithm>    // std::max
+#include <atomic>       // std::atomic
 #include <chrono>       // Time, std::chrono
 #include <functional>   // std::placeholder
 #include <memory>       // smart pointers
@@ -50,6 +52,7 @@
 #include <adnav_comms.h>
 #include <adnav_logger.h>
 #include <adnav_ntrip.h>
+#include "ros_conversions.h"
 
 // Adnav_interfaces
 #include <adnav_interfaces/srv/packet_periods.hpp>
@@ -60,13 +63,15 @@
 
 // ROS2 Packages, Services, Messages
 #include <rclcpp/rclcpp.hpp>
-#include <tf2/LinearMath/Quaternion.h>
+#include <tf2/LinearMath/Quaternion.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
 #include <sensor_msgs/msg/time_reference.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <geometry_msgs/msg/twist.hpp>
+#include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <geometry_msgs/msg/accel_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <sensor_msgs/msg/magnetic_field.hpp>
@@ -107,10 +112,17 @@ constexpr const char * DEFAULT_IP_ADDRESS = "0.0.0.0";
 constexpr const bool   DEFAULT_NTRIP_STATE = false;
 constexpr const int    DEFAULT_GPGGA_REPORT_PERIOD = 1;  // Second(s)
 constexpr const int    DEFAULT_TIMEOUT = 5;
+constexpr const int    CONNECTION_TIMEOUT = 1;  // Second(s)
 constexpr const int    MAX_TIMER_PERIOD = 65535;
 constexpr const int    MIN_TIMER_PERIOD = 1000;
 constexpr const int    MIN_PACKET_PERIOD = 1;
 constexpr const int    MAX_PACKET_PERIOD = 65535;
+// Certus sensor datasheet values in SI units.
+constexpr const double DEFAULT_GYRO_NOISE_DENSITY = 0.004 * M_PI / 180.0;          // rad/s/sqrt(Hz)
+constexpr const double DEFAULT_GYRO_BIAS_INSTABILITY = 3.0 * M_PI / 180.0 / 3600.0; // rad/s
+constexpr const double DEFAULT_ACCEL_NOISE_DENSITY = 100.0e-6 * STANDARD_GRAVITY;   // m/s^2/sqrt(Hz)
+constexpr const double DEFAULT_ACCEL_BIAS_INSTABILITY = 20.0e-6 * STANDARD_GRAVITY; // m/s^2
+constexpr const double DEFAULT_ANGULAR_ACCELERATION_NOISE = 0.1;  // rad/s^2, unmeasured placeholder
 constexpr const int    MIN_PORT = 0;
 constexpr const int    MAX_PORT = 65535;
 
@@ -131,9 +143,19 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     Driver();
     ~Driver();
 
+    /// Output sequences whose imu and accel were dropped.
+    struct ImuDrops {
+        uint64_t missing_orientation_sd = 0;  ///< packet 26 never arrived
+        uint64_t late_orientation_sd = 0;     ///< packet 26 decoded after the sequence gap
+    };
+    ImuDrops imuDrops();
+
+    /// Whether the device has answered the device information request and been configured.
+    bool deviceReady() const;
+
  private:
     // Debug variables
-    int pub_num_ = 0, P28_num_ = 0, P20_num_ = 0, P27_num_ = 0, P33_num_ = 0, P0_num_ = 0;
+    int pub_num_ = 0, P28_num_ = 0, P20_num_ = 0, P33_num_ = 0, P0_num_ = 0;
 
     // Defines what communication method to use, refer to adnav_driver_connection_e.
     int communication_state_;
@@ -170,9 +192,52 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     sensor_msgs::msg::FluidPressure baro_msg_;
     sensor_msgs::msg::Temperature   temp_msg_;
     geometry_msgs::msg::Twist       twist_msg_;
+    geometry_msgs::msg::TwistWithCovarianceStamped body_twist_msg_;
     geometry_msgs::msg::Pose        pose_msg_;
+    geometry_msgs::msg::AccelWithCovarianceStamped accel_msg_;
     diagnostic_msgs::msg::DiagnosticStatus system_status_msg_;
     diagnostic_msgs::msg::DiagnosticStatus filter_status_msg_;
+
+    // Body-frame velocity state. Only access with protection of messages_mutex_.
+    // Latest velocity standard deviation (packet 25, NED frame) cached for the
+    // covariance of the next body velocity (packet 36).
+    velocity_standard_deviation_packet_t velocity_sd_packet_;
+    // Whether a velocity standard deviation packet has been received yet.
+    bool velocity_sd_received_ = false;
+
+    // Every packet in an output sequence shares the time of validity of its packet 20. Only access
+    // with protection of messages_mutex_.
+    SequenceTracker sequence_;
+    bool raw_sensors_fresh_ = false;
+
+    // The linear acceleration covariance of the current sequence. imu and accel share it and, with
+    // packet 26 requested, are not published in a sequence without its packet 26.
+    bool orientation_sd_requested_ = false;
+    // Taken at the sequence's packet 20, so a schedule change before its packet 26 cannot alter it.
+    double sequence_accel_variance_ = 0.0;
+    bool sequence_waits_for_orientation_sd_ = false;
+    bool imu_pending_ = false;
+    bool pending_orientation_sd_late_ = false;
+    ImuDrops imu_drops_;
+    bool linear_covariance_ready_ = false;
+    std::array<double, 9> linear_covariance_{};
+
+    // Latest packet 20 body rates and acceleration in FLU, for packets later in the same sequence.
+    geometry_msgs::msg::Vector3 angular_velocity_flu_;
+    geometry_msgs::msg::Vector3 body_acceleration_flu_;
+
+    // Sensor noise parameters and the variances derived from them at the requested packet rates.
+    // Only access the variances with protection of messages_mutex_.
+    double gyro_noise_density_ = DEFAULT_GYRO_NOISE_DENSITY;
+    double gyro_bias_instability_ = DEFAULT_GYRO_BIAS_INSTABILITY;
+    double accel_noise_density_ = DEFAULT_ACCEL_NOISE_DENSITY;
+    double accel_bias_instability_ = DEFAULT_ACCEL_BIAS_INSTABILITY;
+    double angular_acceleration_noise_ = DEFAULT_ANGULAR_ACCELERATION_NOISE;
+    double gyro_variance_ = 0.0;
+    double accel_variance_ = 0.0;
+    double raw_gyro_variance_ = 0.0;
+    double raw_accel_variance_ = 0.0;
+    double angular_acceleration_variance_ = 0.0;
 
     // Publishers
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr             		imu_pub_;
@@ -182,7 +247,9 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     rclcpp::Publisher<sensor_msgs::msg::FluidPressure>::SharedPtr 			barometric_pressure_pub_;
     rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr 			temperature_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr 				twist_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr body_twist_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr 					pose_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::AccelWithCovarianceStamped>::SharedPtr accel_pub_;
     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr 	system_status_pub_;
     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr 	filter_status_pub_;
 
@@ -192,6 +259,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     rclcpp::CallbackGroup::SharedPtr publishing_group_;
     rclcpp::CallbackGroup::SharedPtr reading_group_;
     rclcpp::CallbackGroup::SharedPtr service_group_;
+    rclcpp::CallbackGroup::SharedPtr connection_group_;
 
     // Parameter callbacks and handlers
     OnSetParametersCallbackHandle::SharedPtr param_set_cb_;
@@ -204,6 +272,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     // Timers
     rclcpp::TimerBase::SharedPtr publish_timer_;
     rclcpp::TimerBase::SharedPtr read_timer_;
+    rclcpp::TimerBase::SharedPtr connection_timer_;
     // Timer intervals
     std::chrono::microseconds publish_timer_interval_;
     std::chrono::microseconds read_timer_interval_;
@@ -225,6 +294,11 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     std::condition_variable srv_cv_;
     bool acknowledge_recieve_;
 
+    // Set once the device information packet arrives and the configuration is sent.
+    std::atomic<bool> device_ready_{false};
+    // steady_clock time of the latest decoded packet, in nanoseconds; zero before the first.
+    std::atomic<int64_t> last_packet_ns_{0};
+
     // NTRIP Variables
     std::unique_ptr<adnav::ntrip::Client> ntrip_client_;
     ntrip_client_state_t ntrip_state_;
@@ -235,7 +309,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     //~~~~~~~~~~~~~~~~~~~~~ Private Methods.
 
     //~~~~~~ Setup Functions
-    void waitForDevicePacket();
+    bool pollDevicePacket();
     void requestDeviceInfo();
     void createPublishers();
     void createServices();
@@ -246,6 +320,8 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     //~~~~~~ Control Functions
     void recievePackets();
     void publishTimerCallback();
+    void connectionTimerCallback();
+    void markPacketReceived();
     void RestartPublisher();
     void RestartReader();
 
@@ -277,6 +353,8 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     rcl_interfaces::msg::SetParametersResult validatePacketTimer(const rclcpp::Parameter& parameter);
     void updatePacketTimer(const rclcpp::Parameter& parameter);
     void validateAndSaveIPAddress(const rclcpp::Parameter& parameter);
+    void updatePacketSchedule();
+    void completeImu();
 
     //~~~~~~ NTRIP Functions
     void updateNTRIPClientService();
@@ -296,8 +374,11 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     void acknowledgeDecoder(an_packet_t* an_packet);
     void deviceInfoDecoder(an_packet_t* an_packet);
     void systemStateRosDecoder(an_packet_t* an_packet);
+    void eulerOrientSDRosDecoder(an_packet_t* an_packet);
+    void angularAccelerationRosDecoder(an_packet_t* an_packet);
+    void bodyVelocityRosDecoder(an_packet_t* an_packet);
+    void velocityStandardDeviationDecoder(an_packet_t* an_packet);
     void ecefPosRosDecoder(an_packet_t* an_packet);
-    void quartOrientSDRosDriver(an_packet_t* an_packet);
     void rawSensorsRosDecoder(an_packet_t* an_packet);
 };
 

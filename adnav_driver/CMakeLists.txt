@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.10)
 set(CMAKE_BUILD_TYPE release)
 project(adnav_driver)
 
@@ -39,35 +39,37 @@ include_directories(
 )
 
 aux_source_directory(src src_MAIN)
+list(REMOVE_ITEM src_MAIN src/main.cpp)
 aux_source_directory(../an-ros-common/src src_COMMON)
 
-add_library(${PROJECT_NAME}_lib
+add_library(${PROJECT_NAME}_lib STATIC
   ${src_MAIN}
   ${src_COMMON}
 )
 
+# Modern CMake targets. ament_target_dependencies() was removed in the
+# ament_cmake shipped with ROS 2 Lyrical, so link these directly.
 set(DEPENDENCIES
-  "rclcpp"
-  "std_msgs"
-  "std_srvs"
-  "sensor_msgs"
-  "diagnostic_msgs"
-  "geometry_msgs"
-  "tf2"
-  "adnav_interfaces"
+  rclcpp::rclcpp
+  tf2::tf2
+  ${std_msgs_TARGETS}
+  ${std_srvs_TARGETS}
+  ${sensor_msgs_TARGETS}
+  ${diagnostic_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  ${adnav_interfaces_TARGETS}
 )
 
 set(EXECUTABLE_NAME "adnav_driver")
 
-ament_target_dependencies(${PROJECT_NAME}_lib ${DEPENDENCIES})
+target_link_libraries(${PROJECT_NAME}_lib ${DEPENDENCIES})
 
 add_executable(${EXECUTABLE_NAME} src/main.cpp)
-target_link_libraries(${EXECUTABLE_NAME} ${PROJECT_NAME}_lib)
-ament_target_dependencies(${EXECUTABLE_NAME} ${DEPENDENCIES})
+target_link_libraries(${EXECUTABLE_NAME} ${PROJECT_NAME}_lib ${DEPENDENCIES})
 
 # add_executable(srv_test src/srv_test.cpp)
 # target_link_libraries(srv_test ${PROJECT_NAME}_lib)
-# ament_target_dependencies(srv_test ${DEPENDENCIES})
+# target_link_libraries(srv_test ${DEPENDENCIES})
 
 install(TARGETS ${EXECUTABLE_NAME}
   DESTINATION lib/${PROJECT_NAME}
@@ -93,6 +95,24 @@ if(BUILD_TESTING)
   # set(ament_cmake_cpplint_FOUND TRUE)
   # ament_lint_auto_find_test_dependencies()
   ament_cpplint()
+
+  find_package(ament_cmake_gtest REQUIRED)
+  set(TEST_DEPENDENCIES
+    ${PROJECT_NAME}_lib
+    rclcpp::rclcpp
+    tf2::tf2
+    ${std_msgs_TARGETS}
+    ${std_srvs_TARGETS}
+    ${sensor_msgs_TARGETS}
+    ${diagnostic_msgs_TARGETS}
+    ${geometry_msgs_TARGETS}
+    ${adnav_interfaces_TARGETS}
+  )
+  ament_add_gtest(test_ros_conversions test/test_ros_conversions.cpp)
+  target_link_libraries(test_ros_conversions ${TEST_DEPENDENCIES})
+  # Runs the driver against a fake Certus on a localhost UDP port.
+  ament_add_gtest(test_driver_decoding test/test_driver_decoding.cpp TIMEOUT 120)
+  target_link_libraries(test_driver_decoding ${TEST_DEPENDENCIES})
 endif()
 
 ament_export_include_directories(include)
